@@ -71,6 +71,8 @@ pair it with `INVESTIGATOR_DAILY_THREADS` to cap worst-case daily LLM spend.
 | `INVESTIGATOR_TMFG=1` | Enable TMFG themes + belief propagation (required for the themes / Key-network tabs). |
 | `INVESTIGATOR_DISABLE_CACHE=1` | Disable the LLM response cache. |
 | `INVESTIGATOR_ASYNC_WORKERS` | NER/extraction concurrency (default 16). Lower it to shrink the memory spike — see below. |
+| `INVESTIGATOR_SESSION_MAX` | Max live sessions held in memory before LRU eviction (default 64). |
+| `INVESTIGATOR_SESSION_TTL` | Seconds a session may sit idle before it is evicted (default 3600). |
 | `INVESTIGATOR_TMFG_UNIFORM_WEIGHTS=1` | Restore topology-only theme weighting (default is evidence-aware). |
 | `INVESTIGATOR_UI_MAX_CONCURRENT` | Max concurrent investigations the UI backend runs (default 1). |
 | `INVESTIGATOR_CORRO_GAIN` / `INVESTIGATOR_CORRO_CAP` | Multi-source corroboration confidence boost (default 0.35 / 8). |
@@ -96,9 +98,14 @@ empty).
 
 **Levers, in order:**
 
-1. **Keep the engine fresh.** A long-running engine accumulates per-session state
-   over its lifetime; restart it periodically (or when free memory gets tight). A
-   restart reclaims that growth.
+1. **Keep the engine fresh.** Per-session state is now bounded — the session
+   store evicts by LRU + idle TTL, and per-session locks are refcounted away
+   when a run finishes — so the engine no longer grows without limit over its
+   lifetime. Tune with `INVESTIGATOR_SESSION_MAX` (default 64 sessions) and
+   `INVESTIGATOR_SESSION_TTL` (default 3600 s) if a heavy multi-session host
+   still climbs. A restart remains the quickest way to reclaim *other* growth
+   (chiefly the in-process LLM cache, which `INVESTIGATOR_DISABLE_CACHE=1`
+   turns off).
 2. **Lower NER concurrency.** `INVESTIGATOR_ASYNC_WORKERS=8` (from 16) roughly
    halves the transient spike during Stage-1/2 — each worker holds a payload
    chunk plus a large gpt-4.1 response in flight. Trades throughput for a smaller

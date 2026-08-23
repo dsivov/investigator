@@ -722,16 +722,47 @@ class InvestigationPipeline:
         # parallel. threading.Lock (not asyncio.Lock) because Flask[async] runs
         # each request in its own event loop/thread, so an asyncio.Lock wouldn't
         # span requests. The guard protects the lock-dict itself.
+        #
+        # Entries are refcounted and dropped when the last user of a session
+        # leaves, so the dict tracks *in-flight* sessions rather than every
+        # session_id the process has ever seen (which leaked for the lifetime
+        # of a long-running engine).
         self._session_locks: dict[str, threading.Lock] = {}
+        self._session_users: dict[str, int] = {}
         self._session_locks_guard = threading.Lock()
 
-    def _session_lock(self, session_id: str) -> threading.Lock:
+    def _acquire_session_lock(self, session_id: str) -> threading.Lock:
+        """Return this session's lock, registering the caller as a user.
+
+        Every call MUST be paired with :meth:`_release_session_lock` — the
+        refcount is what keeps the entry alive while anyone still holds or
+        awaits it.
+        """
         with self._session_locks_guard:
             lock = self._session_locks.get(session_id)
             if lock is None:
                 lock = threading.Lock()
                 self._session_locks[session_id] = lock
+            self._session_users[session_id] = self._session_users.get(session_id, 0) + 1
             return lock
+
+    def _release_session_lock(self, session_id: str) -> None:
+        """Drop the caller's claim, discarding the lock once nobody holds it.
+
+        Refcounting (not a bare ``del`` on release, nor an LRU sweep) is what
+        makes this safe: a waiter spins on ``acquire(blocking=False)`` and so
+        never registers on the lock itself. Deleting an entry while another
+        thread still referenced it would let the next request mint a *second*
+        lock for the same session — and two concurrent runs would then
+        interleave the load -> merge -> save the lock exists to serialise.
+        """
+        with self._session_locks_guard:
+            remaining = self._session_users.get(session_id, 0) - 1
+            if remaining > 0:
+                self._session_users[session_id] = remaining
+                return
+            self._session_users.pop(session_id, None)
+            self._session_locks.pop(session_id, None)
 
     async def run(self, payload: dict) -> dict:
         """Top-level dispatch: parse + branch + error handling."""
@@ -759,20 +790,25 @@ class InvestigationPipeline:
             # so we yield to the event loop while another request for THIS
             # session holds the lock (holds can last minutes over the LLM work);
             # distinct sessions never contend.
-            lock = self._session_lock(investigation_id)
-            while not lock.acquire(blocking=False):
-                await asyncio.sleep(0.1)
+            lock = self._acquire_session_lock(investigation_id)
             try:
-                return await self._standard_pipeline(
-                    investigation_id=investigation_id,
-                    investigation_query=investigation_query,
-                    investigation_subject=investigation_subject,
-                    domain=domain,
-                    text=text,
-                    run=run,
-                )
+                while not lock.acquire(blocking=False):
+                    await asyncio.sleep(0.1)
+                try:
+                    return await self._standard_pipeline(
+                        investigation_id=investigation_id,
+                        investigation_query=investigation_query,
+                        investigation_subject=investigation_subject,
+                        domain=domain,
+                        text=text,
+                        run=run,
+                    )
+                finally:
+                    lock.release()
             finally:
-                lock.release()
+                # Outside the acquire loop as well as the run: a cancellation
+                # while spinning must not strand the refcount at +1 forever.
+                self._release_session_lock(investigation_id)
         except Exception as e:
             if self.debug_mode:
                 raise
